@@ -12,8 +12,9 @@ export function parseCommand(text: string): Command | undefined {
   return { kind: match[1].toLowerCase() as Command['kind'], title: match[2].trim().slice(0, 256), description: match[3].trim() }
 }
 
-// Splits text so that odd indexes are code, which mentions and references skip.
-const code = /(```[\s\S]*?```|`[^`\n]*`)/
+// Splits text so that odd indexes are code, which mentions and references skip. Like on GitHub,
+// code blocks start on their own line, so stray backticks cannot hide a mention.
+const code = /(^ {0,3}```[^`\n]*\n[\s\S]*?^ {0,3}```|`[^`\n]*`)/m
 
 // Matrix IDs and pasted handles must not ping GitHub users.
 function withoutMentions(text: string) {
@@ -88,20 +89,20 @@ export const notices = {
       'Report a bug or request a feature on GitHub without a GitHub account. Start a message with:',
       '',
       '!bug Short summary',
-      'What happened, the steps to reproduce it, what you expected, your OpenTubeX version, your operating system, and how you installed OpenTubeX.',
+      'What happened and the steps to reproduce it.',
       '',
       '!feature Short summary',
       'What you want and why.',
       '',
-      `Your report is posted publicly on GitHub with your Matrix ID. Replies in its thread become comments on GitHub, and GitHub comments show up in the thread. You can file ${limits.reportsPerUser} reports a day.`,
+      `I then ask the questions from our GitHub form in a thread and post your report publicly on GitHub with your Matrix ID. Later replies in the thread become comments on GitHub, and GitHub comments show up in the thread. You can file ${limits.reportsPerUser} reports a day.`,
       '',
       'Mention an issue like #123 and I reply with its title and status.',
     ].join('\n'),
     html: [
       '<p>Report a bug or request a feature on GitHub without a GitHub account. Start a message with:</p>',
-      '<pre><code>!bug Short summary\nWhat happened, the steps to reproduce it, what you expected, your OpenTubeX version, your operating system, and how you installed OpenTubeX.</code></pre>',
+      '<pre><code>!bug Short summary\nWhat happened and the steps to reproduce it.</code></pre>',
       '<pre><code>!feature Short summary\nWhat you want and why.</code></pre>',
-      `<p>Your report is posted publicly on GitHub with your Matrix ID. Replies in its thread become comments on GitHub, and GitHub comments show up in the thread. You can file ${limits.reportsPerUser} reports a day.</p>`,
+      `<p>I then ask the questions from our GitHub form in a thread and post your report publicly on GitHub with your Matrix ID. Later replies in the thread become comments on GitHub, and GitHub comments show up in the thread. You can file ${limits.reportsPerUser} reports a day.</p>`,
       '<p>Mention an issue like #123 and I reply with its title and status.</p>',
     ].join(''),
   },
@@ -114,9 +115,13 @@ export const notices = {
     html: `<p>Too many reports today. Try again tomorrow, or <a href="${newIssue}">file it on GitHub</a>.</p>`,
   },
   failed: {
-    body: `GitHub rejected this report. Check the title and description, or file it on GitHub: ${newIssue}`,
-    html: `<p>GitHub rejected this report. Check the title and description, or <a href="${newIssue}">file it on GitHub</a>.</p>`,
+    body: `I could not file this report. Try again later, or file it on GitHub: ${newIssue}`,
+    html: `<p>I could not file this report. Try again later, or <a href="${newIssue}">file it on GitHub</a>.</p>`,
   },
+  open: { body: 'This thread already has an unfinished report. Start another one with a new message in the room.' },
+  invalid: (hint: string): Notice => ({ body: `I cannot use that answer. ${hint}` }),
+  canceled: { body: 'Canceled. Nothing was posted on GitHub.' },
+  expired: { body: 'I dropped this report because it was unfinished for a day. Send the command again to start over.' },
   issues: (issues: IssueSummary[]): Notice => ({
     body: issues.map(issue => `#${issue.number} ${issue.title} (${status(issue)}): ${issue.html_url}`).join('\n'),
     html: issues

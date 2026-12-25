@@ -1,17 +1,26 @@
 import { DurableObject } from 'cloudflare:workers'
+import { type Answer, descriptionField, done, type Form, hint, InvalidForm, nextField, parseForm, question, readAnswer, report } from './form'
 import { GitHub } from './github'
 import { describe, type Fetch, HttpError } from './http'
-import { Matrix, type MatrixEvent, type MessageContent, messageText, permalink, threadRelation } from './matrix'
-import { commentBody, escapeHtml, issueBody, issueReferences, type IssueSummary, limits, type Notice, notices, parseCommand, removedReport } from './text'
+import { fileLink, isFile, Matrix, type MatrixEvent, messageText, permalink, threadRelation } from './matrix'
+import { type Command, commentBody, escapeHtml, issueBody, issueReferences, type IssueSummary, limits, type Notice, notices, parseCommand, removedReport } from './text'
 import type { GitHubEvent } from './webhook'
 
 const pollInterval = 15_000
+// Keeps the questions coming while someone is answering them.
+const busyPollInterval = 3_000
+const minute = 60_000
 const hour = 3_600_000
 const day = 24 * hour
 // Keeps a conversation about one issue from repeating its link.
-const linkCooldown = 30 * 60_000
+const linkCooldown = 30 * minute
 // Leaves room for the HTML copy within Matrix's 64 KiB event limit.
 const maxRelayedText = 20_000
+const unasked = -1
+const templates = {
+  bug: '.github/ISSUE_TEMPLATE/bug_report.yaml',
+  feature: '.github/ISSUE_TEMPLATE/feature_request.yaml',
+}
 
 interface Thread {
   root: string
@@ -19,6 +28,24 @@ interface Thread {
   room: string
   issue: number
   reporter: string
+}
+
+// A report from its command on. It is open until the bot has confirmed the filed issue.
+interface Report {
+  source: string
+  root: string
+  room: string
+  reporter: string
+  title: string
+  // The issue form as JSON, so template changes do not affect reports that are already started.
+  form: string
+  // The question in the thread: the index of its field, its event, and whether the event has
+  // come back from the homeserver. The event is null while the bot owes the next message, and
+  // empty once the issue is filed.
+  asked: number
+  prompt: string | null
+  seen: number
+  updated: number
 }
 
 interface Message {
@@ -36,6 +63,9 @@ const schema = [
   'CREATE TABLE IF NOT EXISTS threads (root TEXT PRIMARY KEY, source TEXT NOT NULL UNIQUE, room TEXT NOT NULL, issue INTEGER NOT NULL UNIQUE, reporter TEXT NOT NULL)',
   // Pairs each Matrix event with the GitHub comment it mirrors, in either direction.
   'CREATE TABLE IF NOT EXISTS messages (event TEXT PRIMARY KEY, room TEXT NOT NULL, issue INTEGER NOT NULL, comment INTEGER NOT NULL UNIQUE, sender TEXT NOT NULL, origin TEXT NOT NULL)',
+  "CREATE TABLE IF NOT EXISTS reports (source TEXT PRIMARY KEY, root TEXT NOT NULL UNIQUE, room TEXT NOT NULL, reporter TEXT NOT NULL, title TEXT NOT NULL, form TEXT NOT NULL, asked INTEGER NOT NULL, prompt TEXT, seen INTEGER NOT NULL DEFAULT 0, updated INTEGER NOT NULL)",
+  'CREATE TABLE IF NOT EXISTS answers (event TEXT PRIMARY KEY, source TEXT NOT NULL, field INTEGER NOT NULL, value TEXT NOT NULL)',
+  'CREATE INDEX IF NOT EXISTS answers_source ON answers (source)',
   'CREATE TABLE IF NOT EXISTS usage (user TEXT NOT NULL, kind TEXT NOT NULL, at INTEGER NOT NULL)',
   'CREATE INDEX IF NOT EXISTS usage_user ON usage (user, kind, at)',
   'CREATE TABLE IF NOT EXISTS outbox (id INTEGER PRIMARY KEY AUTOINCREMENT, payload TEXT NOT NULL)',
@@ -43,7 +73,7 @@ const schema = [
 
 // Skips events that can never succeed and keeps the rest for the next tick.
 function permanent(error: unknown) {
-  return error instanceof HttpError && !error.retry
+  return error instanceof InvalidForm || (error instanceof HttpError && !error.retry)
 }
 
 export class Bridge extends DurableObject<Env> {
@@ -74,7 +104,8 @@ export class Bridge extends DurableObject<Env> {
     } catch (error) {
       console.error(`Bridge tick failed: ${describe(error)}`)
     } finally {
-      await this.ctx.storage.setAlarm(Date.now() + pollInterval)
+      const busy = this.find("SELECT 1 FROM reports WHERE prompt IS NOT '' AND updated > ?", Date.now() - 10 * minute)
+      await this.ctx.storage.setAlarm(Date.now() + (busy ? busyPollInterval : pollInterval))
     }
   }
 
@@ -82,6 +113,7 @@ export class Bridge extends DurableObject<Env> {
     if (!this.rooms.length) throw new Error('MATRIX_ROOMS is empty')
     await this.drain()
     await this.poll()
+    await this.expire()
   }
 
   private state(key: string) {
@@ -121,6 +153,8 @@ export class Bridge extends DurableObject<Env> {
     const sync = await this.matrix.sync(this.rooms, since)
     for (const [room, { timeline }] of Object.entries(sync.rooms?.join ?? {})) {
       if (!this.rooms.includes(room)) continue
+      // The homeserver left out older events, which may include the bot's questions.
+      if (timeline?.limited) this.sql.exec('UPDATE reports SET seen = 1 WHERE room = ?', room)
       for (const event of timeline?.events ?? []) {
         try {
           await this.handle(room, event)
@@ -138,47 +172,179 @@ export class Bridge extends DurableObject<Env> {
   }
 
   private async handle(room: string, event: MatrixEvent) {
-    if (event.sender === this.state('user')) return
+    if (event.sender === this.state('user')) {
+      this.sql.exec('UPDATE reports SET seen = 1 WHERE prompt = ?', event.event_id)
+      return
+    }
     if (event.type === 'm.room.redaction') return this.redacted(event.redacts ?? event.content.redacts)
     if (event.type !== 'm.room.message') return
     const relation = event.content['m.relates_to']
-    if (relation?.rel_type === 'm.replace') return this.edited(event.sender, relation.event_id, event.content['m.new_content'])
+    if (relation?.rel_type === 'm.replace') return this.edited(event, relation.event_id)
     // Notices come from bots, which must not talk to each other.
     if (event.content.msgtype === 'm.notice') return
     const root = (relation?.rel_type === 'm.thread' && relation.event_id) || event.event_id
     const thread = this.find<Thread>('SELECT * FROM threads WHERE root = ?', root)
-    // A retry after the issue was filed only needs to confirm it.
-    if (thread?.source === event.event_id) return this.notice(room, root, `filed:${event.event_id}`, notices.filed(thread.issue, this.issueUrl(thread.issue)))
+    // A retried event is recorded already and only needs what the bot still owes.
+    const recorded = 'SELECT source FROM reports WHERE source = ? UNION SELECT source FROM answers WHERE event = ?'
+    const retried = this.find<{ source: string }>(recorded, event.event_id, event.event_id)
+    if (retried) return this.proceed(retried.source, event.event_id)
+    // Clients without threads answer with a plain reply to the question.
+    const open = this.find<Report>('SELECT * FROM reports WHERE root = ? OR prompt = ?', root, relation?.['m.in_reply_to']?.event_id || root)
     const text = messageText(event.content)
     const command = text === undefined ? undefined : parseCommand(text)
+    if (open && !thread && !command && event.sender === open.reporter) return this.answer(event, open, text)
     if (text !== undefined && !command) await this.linkIssues(room, event, relation?.rel_type === 'm.thread' ? root : undefined, text)
     if (thread) return this.reply(room, event, thread)
     if (!command) return
     if (command.kind === 'help' || !command.title) return this.notice(room, root, `help:${event.event_id}`, notices.help)
-    if (this.used('report', day, event.sender) >= limits.reportsPerUser || this.used('report', day) >= limits.reportsTotal) {
+    if (open) return this.notice(room, root, `open:${event.event_id}`, notices.open)
+    if (this.reports(event.sender) >= limits.reportsPerUser || this.reports() >= limits.reportsTotal) {
       return this.notice(room, root, `limit:${event.event_id}`, notices.limit)
     }
-    let issue
+    await this.begin(room, root, event, command.kind, command)
+  }
+
+  // Counts open reports too, so nobody answers every question just to hit the limit.
+  private reports(user?: string) {
+    const query = `SELECT COUNT(*) AS count FROM reports WHERE prompt IS NOT ''${user ? ' AND reporter = ?' : ''}`
+    return this.used('report', day, user) + this.sql.exec<{ count: number }>(query, ...(user ? [user] : [])).one().count
+  }
+
+  private async begin(room: string, root: string, event: MatrixEvent, kind: keyof typeof templates, { title, description }: Command) {
+    let form
     try {
-      issue = await this.github.createIssue({
-        title: command.title,
-        body: issueBody(event.sender, permalink(room, event.event_id), command.description),
-        type: command.kind === 'bug' ? 'Bug' : 'Feature',
-      })
+      form = parseForm(await this.github.file(templates[kind]))
     } catch (error) {
       if (permanent(error)) await this.notice(room, root, `failed:${event.event_id}`, notices.failed)
       throw error
     }
     this.sql.exec(
-      'INSERT INTO threads (root, source, room, issue, reporter) VALUES (?, ?, ?, ?, ?)',
-      root,
+      'INSERT INTO reports (source, root, room, reporter, title, form, asked, updated) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
       event.event_id,
+      root,
       room,
-      issue.number,
       event.sender,
+      title,
+      JSON.stringify(form),
+      unasked,
+      Date.now(),
     )
-    this.use('report', event.sender)
-    await this.notice(room, root, `filed:${event.event_id}`, notices.filed(issue.number, issue.html_url))
+    if (description) this.record(event.event_id, event.event_id, descriptionField(form.fields), description)
+    await this.proceed(event.event_id, event.event_id)
+  }
+
+  private answers(source: string) {
+    return this.sql.exec('SELECT event, field, value FROM answers WHERE source = ? ORDER BY rowid', source).toArray() as unknown as Answer[]
+  }
+
+  private record(event: string, source: string, field: number, value: string) {
+    this.sql.exec(
+      'INSERT INTO answers (event, source, field, value) VALUES (?, ?, ?, ?) ON CONFLICT (event) DO UPDATE SET value = excluded.value',
+      event,
+      source,
+      field,
+      value,
+    )
+  }
+
+  private forget(source: string) {
+    this.sql.exec('DELETE FROM answers WHERE source = ?', source)
+    this.sql.exec('DELETE FROM reports WHERE source = ?', source)
+  }
+
+  private async answer(event: MatrixEvent, open: Report, text: string | undefined) {
+    const { source, room, root } = open
+    const word = /^!?(skip|done|cancel)$/i.exec(text ?? '')?.[1].toLowerCase()
+    if (word === 'cancel') {
+      await this.notice(room, root, `canceled:${event.event_id}`, notices.canceled)
+      return this.forget(source)
+    }
+    const { fields } = JSON.parse(open.form) as Form
+    const answers = this.answers(source)
+    // A message sent before the question reached the room continues the previous answer.
+    const index = open.seen ? open.asked : (answers.at(-1)?.field ?? descriptionField(fields))
+    const field = fields[index]
+    if (!field || !(text || isFile(event.content)) || (!open.seen && (word || field.type !== 'text'))) return
+    let value: string | undefined
+    if (word === 'done') value = field.required ? undefined : ''
+    else if (text !== undefined) value = readAnswer(field, text)
+    else if (field.type === 'text') value = fileLink(room, event)
+    if (value === undefined) return this.notice(room, root, `invalid:${event.event_id}`, notices.invalid(hint(field)))
+    this.record(event.event_id, source, word === 'done' ? done : index, value)
+    if (open.seen) this.sql.exec('UPDATE reports SET prompt = NULL, updated = ? WHERE source = ?', Date.now(), source)
+    await this.proceed(source, event.event_id)
+  }
+
+  // Sends what the bot owes the reporter: the next question, or the filed issue.
+  private async proceed(source: string, event: string) {
+    const open = this.find<Report>('SELECT * FROM reports WHERE source = ? AND prompt IS NULL', source)
+    if (!open) return
+    const { room, root, reporter } = open
+    const { fields } = JSON.parse(open.form) as Form
+    let issue = this.find<Thread>('SELECT * FROM threads WHERE source = ?', source)?.issue
+    const next = issue ? undefined : nextField(fields, this.answers(source))
+    if (next !== undefined) {
+      const text = question(fields, next, open.asked === unasked)
+      const prompt = await this.matrix.send(room, `ask:${event}`, {
+        msgtype: 'm.text',
+        body: text,
+        format: 'org.matrix.custom.html',
+        formatted_body: await this.github.render(text),
+        'm.mentions': { user_ids: [reporter] },
+        'm.relates_to': threadRelation(root),
+      })
+      this.sql.exec('UPDATE reports SET asked = ?, prompt = ?, seen = 0 WHERE source = ?', next, prompt, source)
+      return
+    }
+    issue ??= await this.file(open, event)
+    await this.notice(room, root, `filed:${source}`, notices.filed(issue, this.issueUrl(issue)))
+    this.sql.exec("UPDATE reports SET prompt = '' WHERE source = ?", source)
+  }
+
+  private issue({ source, room, reporter, title, form }: Report) {
+    const { fields } = JSON.parse(form) as Form
+    return { title, body: issueBody(reporter, permalink(room, source), report(fields, this.answers(source))) }
+  }
+
+  private async file(open: Report, event: string) {
+    const { source, room, root, reporter } = open
+    let issue
+    try {
+      issue = await this.github.createIssue({ ...this.issue(open), type: (JSON.parse(open.form) as Form).type })
+    } catch (error) {
+      if (permanent(error)) {
+        await this.notice(room, root, `failed:${event}`, notices.failed)
+        this.forget(source)
+      }
+      throw error
+    }
+    this.sql.exec('INSERT INTO threads (root, source, room, issue, reporter) VALUES (?, ?, ?, ?, ?)', root, source, room, issue.number, reporter)
+    this.use('report', reporter)
+    return issue.number
+  }
+
+  // Ends reports whose reporter stopped answering.
+  private async expire() {
+    const query = "SELECT * FROM reports WHERE prompt IS NOT '' AND updated < ?"
+    for (const open of this.sql.exec(query, Date.now() - day).toArray() as unknown as Report[]) {
+      const { source, room, root } = open
+      const { fields } = JSON.parse(open.form) as Form
+      const next = nextField(fields, this.answers(source))
+      try {
+        if (next !== undefined && fields[next].required) {
+          await this.notice(room, root, `expired:${source}`, notices.expired)
+          this.forget(source)
+        } else {
+          this.record(`expired:${source}`, source, done, '')
+          this.sql.exec('UPDATE reports SET prompt = NULL WHERE source = ?', source)
+          await this.proceed(source, `expired:${source}`)
+        }
+      } catch (error) {
+        if (!permanent(error)) throw error
+        console.error(`Dropped an unfinished report: ${describe(error)}`)
+        this.forget(source)
+      }
+    }
   }
 
   private async linkIssues(room: string, event: MatrixEvent, threadRoot: string | undefined, text: string) {
@@ -210,8 +376,7 @@ export class Bridge extends DurableObject<Env> {
     if (this.find('SELECT 1 FROM messages WHERE event = ?', event.event_id)) return
     const text = messageText(event.content)
     if (text === undefined) {
-      const isFile = ['m.image', 'm.file', 'm.video', 'm.audio'].includes(event.content.msgtype ?? '')
-      return isFile ? this.notice(room, thread.root, `file:${event.event_id}`, notices.file) : undefined
+      return isFile(event.content) ? this.notice(room, thread.root, `file:${event.event_id}`, notices.file) : undefined
     }
     const used = this.used('reply', hour, event.sender)
     if (used >= limits.repliesPerUser) {
@@ -232,9 +397,28 @@ export class Bridge extends DurableObject<Env> {
   }
 
   // Matrix accepts edits from anyone, so only the original sender's are mirrored.
-  private async edited(sender: string, target: string | undefined, content: MessageContent | undefined) {
-    const text = messageText(content)
+  private async edited({ event_id, sender, content }: MatrixEvent, target: string | undefined) {
+    const text = messageText(content['m.new_content'])
     if (!target || text === undefined) return
+    const own = this.find<Report>('SELECT * FROM reports WHERE source = ? AND reporter = ?', target, sender)
+    if (own) {
+      const command = parseCommand(text)
+      if (!command?.title || command.kind === 'help') return
+      this.sql.exec('UPDATE reports SET title = ? WHERE source = ?', command.title, target)
+      const { fields } = JSON.parse(own.form) as Form
+      if (command.description) this.record(target, target, descriptionField(fields), command.description)
+      else this.sql.exec('DELETE FROM answers WHERE event = ?', target)
+      return this.refresh(target)
+    }
+    const answered = this.find<Report & Answer>('SELECT * FROM answers JOIN reports USING (source) WHERE event = ? AND reporter = ?', target, sender)
+    if (answered) {
+      const field = (JSON.parse(answered.form) as Form).fields[answered.field]
+      if (!field) return
+      const value = readAnswer(field, text)
+      if (value === undefined) return this.notice(answered.room, answered.root, `invalid:${event_id}`, notices.invalid(hint(field)))
+      this.record(target, answered.source, answered.field, value)
+      return this.refresh(answered.source)
+    }
     const thread = this.find<Thread>('SELECT * FROM threads WHERE source = ? AND reporter = ?', target, sender)
     if (thread) {
       const command = parseCommand(text)
@@ -246,11 +430,24 @@ export class Bridge extends DurableObject<Env> {
     if (message) await this.github.editComment(message.comment, commentBody(sender, permalink(message.room, target), text))
   }
 
+  // Updates the issue after an answer changed. Open reports have none yet.
+  private async refresh(source: string) {
+    const thread = this.find<Thread>('SELECT * FROM threads WHERE source = ?', source)
+    const changed = this.find<Report>('SELECT * FROM reports WHERE source = ?', source)
+    if (thread && changed) await this.github.updateIssue(thread.issue, this.issue(changed))
+  }
+
   // Senders and moderators can redact, and both should take the text off GitHub.
   private async redacted(target: string | undefined) {
     if (!target) return
     const thread = this.find<Thread>('SELECT * FROM threads WHERE source = ?', target)
-    if (thread) return this.github.updateIssue(thread.issue, { ...removedReport, state: 'closed', state_reason: 'not_planned' })
+    if (thread) await this.github.updateIssue(thread.issue, { ...removedReport, state: 'closed', state_reason: 'not_planned' })
+    this.forget(target)
+    const source = this.find<{ source: string }>('SELECT source FROM answers WHERE event = ?', target)?.source
+    if (source) {
+      this.sql.exec('DELETE FROM answers WHERE event = ?', target)
+      return this.refresh(source)
+    }
     const message = this.find<Message>("SELECT * FROM messages WHERE event = ? AND origin = 'matrix'", target)
     if (!message) return
     try {

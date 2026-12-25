@@ -10,6 +10,7 @@ export interface Relation {
 export interface MessageContent {
   msgtype?: string
   body?: unknown
+  filename?: unknown
   'm.relates_to'?: Relation
   'm.new_content'?: MessageContent
   redacts?: string
@@ -26,7 +27,7 @@ export interface MatrixEvent {
 
 export interface SyncResponse {
   next_batch: string
-  rooms?: { join?: Record<string, { timeline?: { events?: MatrixEvent[] } }> }
+  rooms?: { join?: Record<string, { timeline?: { events?: MatrixEvent[]; limited?: boolean } }> }
 }
 
 export class Matrix {
@@ -89,6 +90,19 @@ export function permalink(room: string, event: string) {
 
 export function threadRelation(root: string): Relation {
   return { rel_type: 'm.thread', event_id: root, is_falling_back: true, 'm.in_reply_to': { event_id: root } }
+}
+
+const files: Record<string, string> = { 'm.image': 'Image', 'm.video': 'Video', 'm.audio': 'Audio', 'm.file': 'File' }
+
+export function isFile(content: MessageContent) {
+  return Object.hasOwn(files, content.msgtype ?? '')
+}
+
+// Links to a file on Matrix, below its caption if it has one.
+export function fileLink(room: string, event: MatrixEvent) {
+  const { msgtype, body, filename } = event.content
+  const caption = typeof filename === 'string' && typeof body === 'string' && body !== filename ? `${body}\n\n` : ''
+  return `${caption}[${files[msgtype ?? '']} on Matrix](${permalink(room, event.event_id)})`
 }
 
 // Returns the text of a typed message, without the quoted reply fallback older clients add.

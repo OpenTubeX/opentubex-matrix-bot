@@ -80,7 +80,13 @@ export class GitHub {
     return this.call<T>(method, path, await this.installationToken(), body)
   }
 
-  createIssue(issue: { title: string; body: string; type: string }) {
+  // Reads a file from the default branch.
+  async file(path: string) {
+    const { content } = await this.request<{ content: string }>('GET', `/repos/${this.repository}/contents/${path}`)
+    return new TextDecoder().decode(Uint8Array.from(atob(content), character => character.charCodeAt(0)))
+  }
+
+  createIssue(issue: { title: string; body: string; type?: string }) {
     return this.request<Issue>('POST', `/repos/${this.repository}/issues`, issue)
   }
 

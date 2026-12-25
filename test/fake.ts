@@ -4,6 +4,44 @@ export const room = '!room:example.org'
 export const bot = '@bot:example.org'
 const repo = '/repos/OpenTubeX/OpenTubeX'
 
+// One field of each kind, in an order that differs from the one the bot asks in.
+const form = `
+type: Bug
+body:
+  - type: markdown
+    attributes:
+      value: Read this first
+  - type: checkboxes
+    attributes:
+      label: Guidelines
+      options:
+        - label: I searched the tracker
+          required: true
+  - type: textarea
+    attributes:
+      label: Describe the bug
+    validations:
+      required: true
+  - type: input
+    attributes:
+      label: Last working version
+      placeholder: e.g. v1.2.3
+  - type: dropdown
+    attributes:
+      label: Operating System
+      multiple: true
+      options: [Windows, Linux, Android, Other]
+    validations:
+      required: true
+  - type: textarea
+    attributes:
+      label: Diagnostic report
+      value: |
+        \`\`\`text
+
+        \`\`\`
+`
+
 interface Call {
   method: string
   path: string
@@ -18,7 +56,8 @@ export function fakeServices() {
   const batches = new Map<string, SyncResponse>()
   let issue = 100
   let comment = 1000
-  let sent = 0
+  const sent = new Map<string, string>()
+  const echoes: MatrixEvent[] = []
 
   async function http(input: string, init: RequestInit = {}) {
     const url = new URL(input)
@@ -33,6 +72,7 @@ export function fakeServices() {
         issue++
         return json({ number: issue, html_url: `https://github.com/OpenTubeX/OpenTubeX/issues/${issue}` }, 201)
       }
+      if (path.startsWith(`${repo}/contents/`)) return json({ content: btoa(form) })
       const lookup = method === 'GET' && path.match(/\/issues\/(\d+)$/)?.[1]
       if (lookup) {
         if (lookup === '999') return json({}, 404)
@@ -50,7 +90,13 @@ export function fakeServices() {
         const since = url.searchParams.get('since')
         return json(since ? (batches.get(since) ?? { next_batch: since }) : { next_batch: 's0' })
       }
-      if (method === 'PUT') return json({ event_id: `$bot${++sent}` })
+      if (method === 'PUT') {
+        // A repeated transaction ID returns the first event.
+        const id = sent.get(path) ?? `$bot${sent.size + 1}`
+        if (!sent.has(path) && path.includes('/send/')) echoes.push({ type: 'm.room.message', event_id: id, sender: bot, content: body ?? {} })
+        sent.set(path, id)
+        return json({ event_id: id })
+      }
     }
     return json({ error: `Unexpected ${method} ${url}` }, 418)
   }
@@ -58,6 +104,8 @@ export function fakeServices() {
   return {
     http,
     calls,
+    // The bot's own messages, which the next sync returns to it.
+    echoes,
     // Serves events to the sync that starts at `since`, as often as it is requested.
     batch(since: string, next: string, events: MatrixEvent[]) {
       batches.set(since, { next_batch: next, rooms: { join: { [room]: { timeline: { events } } } } })
